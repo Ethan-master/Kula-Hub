@@ -33,6 +33,7 @@ export function mapJob(row: JsonRecord) {
 
 export function mapApplication(row: JsonRecord) {
   const driveUploadInProgress = row.drive_upload_error === DRIVE_UPLOAD_IN_PROGRESS;
+  const hasResumeArtifact = Boolean(row.drive_file_id || row.resume_word_path);
   return {
     _id: row.id,
     job_title: row.job_title,
@@ -46,7 +47,8 @@ export function mapApplication(row: JsonRecord) {
     industry_domain: row.industry_domain,
     job_url: row.job_url,
     description: row.description,
-    resumeWordPath: row.resume_word_path ? `/applications/${row.id}/download` : null,
+    resumeWordPath: hasResumeArtifact ? `/applications/${row.id}/download` : null,
+    hasLegacyResume: Boolean(row.resume_word_path),
     cvPath: row.cv_path,
     driveDocxLink: row.drive_docx_link || null,
     driveDocxDownloadLink: row.drive_docx_download_link || null,

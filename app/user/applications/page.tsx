@@ -28,22 +28,18 @@ import { toast } from "react-toastify";
 import { notifyApplicationQueue } from "@/lib/resume/queue-client";
 
 const APPLICATION_POLL_INTERVAL_MS = 30_000;
+const APPLICATION_PAGE_SIZE = 20;
 
-function getApplicationFilterDateKey(rawDate?: string | null) {
-  if (!rawDate) {
-    return "";
-  }
+function getApplicationDateBounds(rawDate: string) {
+  if (!rawDate) return null;
+  const [year, month, day] = rawDate.split("-").map(Number);
+  if (!year || !month || !day) return null;
 
-  const date = new Date(rawDate);
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
+  const start = new Date(year, month - 1, day);
+  const end = new Date(year, month - 1, day + 1);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
 
-  const year = date.getFullYear();
-  const month = `${date.getMonth() + 1}`.padStart(2, "0");
-  const day = `${date.getDate()}`.padStart(2, "0");
-
-  return `${year}-${month}-${day}`;
+  return { dateFrom: start.toISOString(), dateTo: end.toISOString() };
 }
 
 function formatApplicationDate(rawDate?: string | null) {
@@ -94,6 +90,11 @@ export default function Applications() {
     "bg-white/[0.06] text-slate-100 hover:bg-white/[0.1]";
   const [isLoading, setIsLoading] = useState(true);
   const [applications, setApplications] = useState<any[]>([]);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalApplications, setTotalApplications] = useState(0);
+  const [activeApplicationIds, setActiveApplicationIds] = useState<string[]>([]);
+  const [exportingFormat, setExportingFormat] = useState<"json" | "links" | null>(null);
   const [loadError, setLoadError] = useState("");
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false);
@@ -107,6 +108,7 @@ export default function Applications() {
   const [pendingDelApp, setPendingDelApp] = useState<string>('')
   const [driveUploadingIds, setDriveUploadingIds] = useState<Set<string>>(new Set());
   const applicationsRequestRef = useRef<Promise<any[]> | null>(null);
+  const applicationsRequestSequenceRef = useRef(0);
   const activeApplicationActionsRef = useRef(0);
   const applicationActionsIdleWaitersRef = useRef<Array<() => void>>([]);
 
@@ -114,23 +116,35 @@ export default function Applications() {
   // State for Filters
   // ------------------------
   const [filterCompany, setFilterCompany] = useState("");
+  const [debouncedCompany, setDebouncedCompany] = useState("");
   const [filterStatus, setFilterStatus] = useState("");
   const [filterDate, setFilterDate] = useState("");
 
-  // Filtered applications
-  const filteredApplications = applications.filter((app) => {
-    const matchCompany = filterCompany
-      ? app.company?.toLowerCase().includes(filterCompany.toLowerCase())
-      : true;
-    const matchStatus = filterStatus
-      ? getApplicationDisplayStatus(app) === filterStatus
-      : true;
-    const matchDate = filterDate
-      ? getApplicationFilterDateKey(app.date_applied) === filterDate
-      : true;
+  const filtersAreActive = Boolean(debouncedCompany || filterStatus || filterDate);
 
-    return matchCompany && matchStatus && matchDate;
-  });
+  async function handleCopyDescription(appId: string) {
+    try {
+      const token = localStorage.getItem("token");
+      const response = await fetch(
+        `${process.env.NEXT_PUBLIC_BACKEND_URL || "/api"}/applications/${appId}/detail`,
+        {
+          headers: {
+            "Content-Type": "application/json",
+            ...(token && { Authorization: `Bearer ${token}` }),
+          },
+        },
+      );
+      const data = await response.json().catch(() => null);
+      if (!response.ok || !data?.success) {
+        throw new Error(data?.message || data?.error || "Description could not be loaded.");
+      }
+
+      await navigator.clipboard.writeText(data.data?.description || "");
+      toast.success("Job description copied.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Description could not be copied.");
+    }
+  }
 
   // ------------------------
   // Table Columns
@@ -358,9 +372,37 @@ export default function Applications() {
     },
     { header: "Job Title", accessorKey: "job_title" },
     {
-      header: "Drive Word Link",
+      header: "Drive Resume",
       accessorKey: "driveDocxLink",
       cell: (row: any) => {
+        if (
+          row.hasLegacyResume
+          && (row.driveUploadInProgress || ["Pending", "Generating"].includes(row.status))
+        ) {
+          return <div className="text-center text-sm text-gray-400">Migrating...</div>;
+        }
+
+        if (row.hasLegacyResume && !row.driveUploadInProgress) {
+          const isUploading = driveUploadingIds.has(row._id);
+          return (
+            <div className="flex justify-center">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={isUploading}
+                onClick={() => handleDriveUpload(row._id)}
+                title={row.driveUploadError}
+              >
+                {isUploading
+                  ? "Retrying..."
+                  : row.driveDocxLink
+                    ? row.driveUploadError ? "Retry cleanup" : "Clean legacy"
+                    : row.driveUploadError ? "Retry Drive" : "Move to Drive"}
+              </Button>
+            </div>
+          );
+        }
+
         if (!row.driveDocxLink) {
           if (row.resumeWordPath && row.driveUploadInProgress) {
             if (updateIsStale(row.updatedAt)) {
@@ -382,23 +424,6 @@ export default function Applications() {
             return <div className="text-center text-sm text-gray-400">Uploading...</div>;
           }
 
-          if (row.resumeWordPath && row.driveUploadError) {
-            const isUploading = driveUploadingIds.has(row._id);
-            return (
-              <div className="flex justify-center">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={isUploading}
-                  onClick={() => handleDriveUpload(row._id)}
-                  title={row.driveUploadError}
-                >
-                  {isUploading ? "Uploading..." : "Retry Drive"}
-                </Button>
-              </div>
-            );
-          }
-
           return (
             <div className="flex justify-center">
               <span className="text-gray-400">N/A</span>
@@ -406,9 +431,9 @@ export default function Applications() {
           );
         }
         return (
-          <div className="max-w-60 truncate text-center" title="Open the editable Google Docs copy">
+          <div className="max-w-60 truncate text-center" title="Open the private DOCX in Google Drive">
             <a href={row.driveDocxLink} target="_blank" rel="noopener noreferrer">
-              Open Google Doc
+              Open in Drive
             </a>
           </div>
         );
@@ -424,23 +449,16 @@ export default function Applications() {
     {
       header: "Description",
       accessorKey: "description",
-      cell: (row: any) => {
-        const description = row.description;
-
-        const handleCopy = () => {
-          navigator.clipboard.writeText(description);
-        };
-
-        return (
-          <div
-            className="max-w-xs truncate cursor-pointer hover:underline"
-            title={description}
-            onClick={handleCopy}
-          >
-            {description}
-          </div>
-        );
-      }
+      cell: (row: any) => (
+        <button
+          type="button"
+          className="whitespace-nowrap text-cyan-300 hover:underline"
+          title="Load and copy the full job description"
+          onClick={() => handleCopyDescription(row._id)}
+        >
+          Copy description
+        </button>
+      ),
     },
   ];
 
@@ -467,15 +485,20 @@ export default function Applications() {
         await waitForApplicationActions();
       }
 
-      if (applicationsRequestRef.current) {
-        return await applicationsRequestRef.current;
-      }
-
+      const requestSequence = ++applicationsRequestSequenceRef.current;
       const request = (async () => {
         try {
           const token = localStorage.getItem("token");
+          const searchParams = new URLSearchParams({ page: String(currentPage) });
+          if (debouncedCompany) searchParams.set("company", debouncedCompany);
+          if (filterStatus) searchParams.set("status", filterStatus);
+          const dateBounds = getApplicationDateBounds(filterDate);
+          if (dateBounds) {
+            searchParams.set("dateFrom", dateBounds.dateFrom);
+            searchParams.set("dateTo", dateBounds.dateTo);
+          }
           const res = await fetch(
-            `${process.env.NEXT_PUBLIC_BACKEND_URL || "/api"}/applications`,
+            `${process.env.NEXT_PUBLIC_BACKEND_URL || "/api"}/applications?${searchParams}`,
             {
               method: "GET",
               headers: {
@@ -491,11 +514,26 @@ export default function Applications() {
           }
 
           const nextApplications = Array.isArray(data.data) ? data.data : [];
+          if (requestSequence !== applicationsRequestSequenceRef.current) {
+            return nextApplications;
+          }
+
+          const nextTotalPages = Math.max(1, Number(data.pagination?.totalPages) || 1);
+          const nextTotal = Math.max(0, Number(data.pagination?.total) || 0);
           setApplications(nextApplications);
+          setTotalPages(nextTotalPages);
+          setTotalApplications(nextTotal);
+          setActiveApplicationIds(Array.isArray(data.activeIds) ? data.activeIds : []);
           setLoadError("");
+
+          if (currentPage > nextTotalPages) {
+            setCurrentPage(nextTotalPages);
+          }
           return nextApplications;
         } catch (error) {
-          setLoadError(error instanceof Error ? error.message : "Applications could not be loaded.");
+          if (requestSequence === applicationsRequestSequenceRef.current) {
+            setLoadError(error instanceof Error ? error.message : "Applications could not be loaded.");
+          }
           return [];
         }
       })();
@@ -514,7 +552,7 @@ export default function Applications() {
         setIsLoading(false);
       }
     }
-  }, [waitForApplicationActions]);
+  }, [currentPage, debouncedCompany, filterDate, filterStatus, waitForApplicationActions]);
 
   const runApplicationAction = async <Result,>(action: () => Promise<Result>) => {
     activeApplicationActionsRef.current += 1;
@@ -543,17 +581,22 @@ export default function Applications() {
   // Lifecycle
   // ------------------------
   useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setCurrentPage(1);
+      setDebouncedCompany(filterCompany.trim());
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [filterCompany]);
+
+  useEffect(() => {
     void getApplications(true);
   }, [getApplications]);
 
-  const hasActiveApplicationWork = applications.some((application) =>
-    application.status === "Pending"
-    || application.status === "Generating"
-    || application.driveUploadInProgress
-  );
+  const activeApplicationIdsKey = activeApplicationIds.join(",");
 
   useEffect(() => {
-    if (!hasActiveApplicationWork) {
+    if (!activeApplicationIdsKey) {
       return;
     }
 
@@ -564,6 +607,44 @@ export default function Applications() {
       if (pollTimer !== undefined) {
         clearTimeout(pollTimer);
         pollTimer = undefined;
+      }
+    };
+
+    const pollStatuses = async () => {
+      if (cancelled || activeApplicationActionsRef.current > 0) return;
+
+      try {
+        const token = localStorage.getItem("token");
+        const searchParams = new URLSearchParams({
+          ids: activeApplicationIdsKey,
+        });
+        const response = await fetch(
+          `${process.env.NEXT_PUBLIC_BACKEND_URL || "/api"}/applications/status?${searchParams}`,
+          {
+            headers: {
+              "Content-Type": "application/json",
+              ...(token && { Authorization: `Bearer ${token}` }),
+            },
+          },
+        );
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data?.success || cancelled) return;
+
+        const updates = Array.isArray(data.updates) ? data.updates : [];
+        if (updates.length > 0) {
+          const updatesById = new Map(updates.map((update: any) => [update._id, update]));
+          setApplications((current) => current.map((application) => {
+            const update = updatesById.get(application._id);
+            return update ? { ...application, ...update } : application;
+          }));
+        }
+
+        setActiveApplicationIds(Array.isArray(data.activeIds) ? data.activeIds : []);
+        if (filterStatus && updates.length > 0) {
+          await getApplications(false);
+        }
+      } catch {
+        // A later compact poll or a manual refresh can recover transient errors.
       }
     };
 
@@ -579,12 +660,7 @@ export default function Applications() {
           return;
         }
 
-        if (activeApplicationActionsRef.current > 0) {
-          schedulePoll();
-          return;
-        }
-
-        await getApplications(false);
+        await pollStatuses();
         schedulePoll();
       }, APPLICATION_POLL_INTERVAL_MS);
     };
@@ -592,12 +668,7 @@ export default function Applications() {
     const handleVisibilityChange = () => {
       clearPollTimer();
       if (document.visibilityState === "visible") {
-        if (activeApplicationActionsRef.current > 0) {
-          schedulePoll();
-          return;
-        }
-
-        void getApplications(false).finally(schedulePoll);
+        void pollStatuses().finally(schedulePoll);
       }
     };
 
@@ -609,7 +680,7 @@ export default function Applications() {
       clearPollTimer();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [getApplications, hasActiveApplicationWork]);
+  }, [activeApplicationIdsKey, filterStatus, getApplications]);
 
   const handleRestore = async (appId: string) => {
     try {
@@ -624,6 +695,7 @@ export default function Applications() {
     setApplications((current) => current.map((application) =>
       application._id === appId ? { ...application, status: "Pending", generationError: null } : application
     ));
+    setActiveApplicationIds((current) => current.includes(appId) ? current : [...current, appId]);
     try {
       await runApplicationAction(async () => {
         const token = localStorage.getItem("token");
@@ -688,6 +760,7 @@ export default function Applications() {
       await getApplications();
     } catch (error: any) {
       toast.error(error.message || "Download failed.");
+      await getApplications(false);
     }
   };
 
@@ -726,55 +799,54 @@ export default function Applications() {
     }
   };
 
-  const downloadFile = (content: string, fileName: string, mimeType: string) => {
-    const blob = new Blob([content], { type: mimeType });
-    const link = document.createElement("a");
-    const url = URL.createObjectURL(blob);
-
-    link.setAttribute("href", url);
-    link.setAttribute("download", fileName);
-    link.style.visibility = "hidden";
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
-
-  const exportToJson = () => {
+  const exportApplications = async (format: "json" | "links") => {
+    if (exportingFormat) return;
+    setExportingFormat(format);
     try {
-      const exportData = filteredApplications.map((app) => ({
-        job_link: app.job_url || "",
-        job_title: app.job_title || "",
-        company: app.company || "",
-        job_description: app.description || "",
-      }));
+      const token = localStorage.getItem("token");
+      const searchParams = new URLSearchParams({ format });
+      if (debouncedCompany) searchParams.set("company", debouncedCompany);
+      if (filterStatus) searchParams.set("status", filterStatus);
+      const dateBounds = getApplicationDateBounds(filterDate);
+      if (dateBounds) {
+        searchParams.set("dateFrom", dateBounds.dateFrom);
+        searchParams.set("dateTo", dateBounds.dateTo);
+      }
 
-      downloadFile(
-        JSON.stringify(exportData, null, 2),
-        `applications_${new Date().toISOString().slice(0, 10)}.json`,
-        "application/json;charset=utf-8;"
+      const response = await fetch(
+        `${process.env.NEXT_PUBLIC_BACKEND_URL || "/api"}/applications/export?${searchParams}`,
+        {
+          headers: {
+            ...(token && { Authorization: `Bearer ${token}` }),
+          },
+        },
       );
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.message || data?.error || "Applications could not be exported.");
+      }
+
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const contentDisposition = response.headers.get("Content-Disposition");
+      const responseFilename = contentDisposition?.match(/filename="([^"]+)"/i)?.[1];
+      link.href = url;
+      link.download = responseFilename
+        || `${format === "links" ? "job_links" : "applications"}_${new Date().toISOString().slice(0, 10)}.${format === "links" ? "txt" : "json"}`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to export JSON.");
+      toast.error(error instanceof Error ? error.message : "Applications could not be exported.");
+    } finally {
+      setExportingFormat(null);
     }
   };
 
-  const exportJobLinks = () => {
-    try {
-      const links = filteredApplications
-        .map((app) => app.job_url?.trim())
-        .filter(Boolean)
-        .join("\n");
-
-      downloadFile(
-        links,
-        `job_links_${new Date().toISOString().slice(0, 10)}.txt`,
-        "text/plain;charset=utf-8;"
-      );
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to export job links.");
-    }
-  };
+  const exportToJson = () => void exportApplications("json");
+  const exportJobLinks = () => void exportApplications("links");
 
   const handleOnApply = async (appId: string, jobUrl: string) => {
     try {
@@ -951,7 +1023,7 @@ export default function Applications() {
                   <div className="flex items-center justify-between">
                     <CardTitle className="flex items-center text-slate-100">
                       <Users className="mr-2 h-5 w-5 text-cyan-400" />
-                      Applications
+                      Applications ({totalApplications})
                     </CardTitle>
 
                     <div className="flex items-center space-x-2">
@@ -960,16 +1032,18 @@ export default function Applications() {
                         size="sm"
                         className="text-slate-400 hover:bg-white/[0.04] hover:text-cyan-300"
                         onClick={exportToJson}
+                        disabled={Boolean(exportingFormat)}
                       >
-                        Export Json
+                        {exportingFormat === "json" ? "Exporting..." : "Export Json"}
                       </Button>
                       <Button
                         variant="ghost"
                         size="sm"
                         className="text-slate-400 hover:bg-white/[0.04] hover:text-cyan-300"
                         onClick={exportJobLinks}
+                        disabled={Boolean(exportingFormat)}
                       >
-                        Export Job Links
+                        {exportingFormat === "links" ? "Exporting..." : "Export Job Links"}
                       </Button>
                       <Button
                         variant="ghost"
@@ -994,9 +1068,10 @@ export default function Applications() {
 
                     <Select
                       value={filterStatus || "all"}
-                      onValueChange={(value) =>
-                        setFilterStatus(value === "all" ? "" : value)
-                      }
+                      onValueChange={(value) => {
+                        setCurrentPage(1);
+                        setFilterStatus(value === "all" ? "" : value);
+                      }}
                     >
                       <SelectTrigger className={`w-40 ${fieldClassName}`}>
                         <SelectValue placeholder="All Status" />
@@ -1016,7 +1091,10 @@ export default function Applications() {
                     <input
                       type="date"
                       value={filterDate}
-                      onChange={(e) => setFilterDate(e.target.value)}
+                      onChange={(e) => {
+                        setCurrentPage(1);
+                        setFilterDate(e.target.value);
+                      }}
                       className={fieldClassName}
                     />
                   </div>
@@ -1032,9 +1110,15 @@ export default function Applications() {
                 )}
                 <CustomTable
                   columns={columns}
-                  data={filteredApplications}
-                  rowsPerPage={20}
-                  emptyMessage={applications.length === 0 ? "No applications yet. Create a job to add your first application." : "No applications match the selected filters."}
+                  data={applications}
+                  rowsPerPage={APPLICATION_PAGE_SIZE}
+                  pagination={{
+                    currentPage,
+                    totalPages,
+                    onPageChange: setCurrentPage,
+                  }}
+                  rowOffset={(currentPage - 1) * APPLICATION_PAGE_SIZE}
+                  emptyMessage={filtersAreActive ? "No applications match the selected filters." : "No applications yet. Create a job to add your first application."}
                 />
               </CardContent>
             </Card>

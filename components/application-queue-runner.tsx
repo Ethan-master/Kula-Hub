@@ -6,7 +6,7 @@ import { APPLICATION_QUEUE_EVENT } from "@/lib/resume/queue-client";
 
 // Save/retry events wake the queue immediately. This slower heartbeat is only
 // a recovery path for missed events or interrupted workers.
-const QUEUE_HEARTBEAT_MS = 60_000;
+const QUEUE_HEARTBEAT_MS = 5 * 60_000;
 
 export default function ApplicationQueueRunner() {
   useEffect(() => {
@@ -74,16 +74,23 @@ export default function ApplicationQueueRunner() {
     };
 
     const requestRun = () => {
+      if (document.visibilityState !== "visible") return;
       void runQueue();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") requestRun();
     };
 
     requestRun();
     window.addEventListener(APPLICATION_QUEUE_EVENT, requestRun);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
     const heartbeat = window.setInterval(requestRun, QUEUE_HEARTBEAT_MS);
 
     return () => {
       mounted = false;
       window.removeEventListener(APPLICATION_QUEUE_EVENT, requestRun);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.clearInterval(heartbeat);
     };
   }, []);

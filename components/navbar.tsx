@@ -81,14 +81,6 @@ type MonitorSnapshot = {
   timestamp: string;
 };
 
-type ApplicationRecord = {
-  _id: string;
-  status?: string;
-  is_closed?: boolean;
-  created_at?: string;
-  date_applied?: string | null;
-};
-
 type PasswordForm = {
   currentPassword: string;
   newPassword: string;
@@ -110,6 +102,13 @@ type SecurityDraft = {
 type GraphPoint = {
   label: string;
   count: number;
+};
+
+type ApplicationMetrics = {
+  total: number;
+  applied: number;
+  generated: number;
+  charts: Record<MonitorRange, GraphPoint[]>;
 };
 
 const DIALOG_CLASS_NAME =
@@ -140,6 +139,17 @@ const EMPTY_SECURITY_DRAFT: SecurityDraft = {
   provider: "deepseek",
   deepseekApiKey: "",
   openaiApiKey: "",
+};
+
+const EMPTY_APPLICATION_METRICS: ApplicationMetrics = {
+  total: 0,
+  applied: 0,
+  generated: 0,
+  charts: {
+    daily: [],
+    weekly: [],
+    monthly: [],
+  },
 };
 
 function decodeTokenPayload(token: string | null) {
@@ -188,16 +198,6 @@ function parseStoredUser(rawUser: string | null): UserProfile | null {
   }
 }
 
-function getApplicationDate(application: ApplicationRecord) {
-  const rawDate = application.created_at || application.date_applied;
-  if (!rawDate) {
-    return null;
-  }
-
-  const date = new Date(rawDate);
-  return Number.isNaN(date.getTime()) ? null : date;
-}
-
 function maskApiKey(value: string) {
   if (!value) {
     return "Not configured";
@@ -208,69 +208,6 @@ function maskApiKey(value: string) {
   }
 
   return `${value.slice(0, 4)}...${value.slice(-4)}`;
-}
-
-function startOfWeek(date: Date) {
-  const copy = new Date(date);
-  const day = copy.getDay();
-  const diff = (day + 6) % 7;
-  copy.setDate(copy.getDate() - diff);
-  copy.setHours(0, 0, 0, 0);
-  return copy;
-}
-
-function buildGraphSeries(
-  applications: ApplicationRecord[],
-  range: MonitorRange
-): GraphPoint[] {
-  const now = new Date();
-  const dates = applications
-    .map((application) => getApplicationDate(application))
-    .filter((date): date is Date => Boolean(date));
-
-  if (range === "daily") {
-    return Array.from({ length: 7 }, (_, index) => {
-      const day = new Date(now);
-      day.setHours(0, 0, 0, 0);
-      day.setDate(now.getDate() - (6 - index));
-      const nextDay = new Date(day);
-      nextDay.setDate(day.getDate() + 1);
-
-      return {
-        label: day.toLocaleDateString("en-US", { weekday: "short" }),
-        count: dates.filter((date) => date >= day && date < nextDay).length,
-      };
-    });
-  }
-
-  if (range === "weekly") {
-    const thisWeek = startOfWeek(now);
-    return Array.from({ length: 8 }, (_, index) => {
-      const weekStart = new Date(thisWeek);
-      weekStart.setDate(thisWeek.getDate() - 7 * (7 - index));
-      const weekEnd = new Date(weekStart);
-      weekEnd.setDate(weekStart.getDate() + 7);
-
-      return {
-        label: `${weekStart.toLocaleDateString("en-US", { month: "short", day: "numeric" })}`,
-        count: dates.filter((date) => date >= weekStart && date < weekEnd).length,
-      };
-    });
-  }
-
-  return Array.from({ length: 6 }, (_, index) => {
-    const monthDate = new Date(now.getFullYear(), now.getMonth() - (5 - index), 1);
-    const nextMonthDate = new Date(
-      monthDate.getFullYear(),
-      monthDate.getMonth() + 1,
-      1
-    );
-
-    return {
-      label: monthDate.toLocaleDateString("en-US", { month: "short" }),
-      count: dates.filter((date) => date >= monthDate && date < nextMonthDate).length,
-    };
-  });
 }
 
 function ApplicationsBarChart({
@@ -333,7 +270,7 @@ export default function Navbar() {
     useState<SecuritySettings>(DEFAULT_SECURITY_SETTINGS);
   const [securityDraft, setSecurityDraft] = useState<SecurityDraft>(EMPTY_SECURITY_DRAFT);
   const [isChangingPassword, setIsChangingPassword] = useState(false);
-  const [applications, setApplications] = useState<ApplicationRecord[]>([]);
+  const [applicationMetrics, setApplicationMetrics] = useState<ApplicationMetrics>(EMPTY_APPLICATION_METRICS);
   const [isLoadingApplications, setIsLoadingApplications] = useState(false);
   const [monitor, setMonitor] = useState<MonitorSnapshot>({
     currentRoute: pathname,
@@ -459,10 +396,13 @@ export default function Navbar() {
       return;
     }
 
-    const loadApplications = async () => {
+    const loadApplicationMetrics = async () => {
       setIsLoadingApplications(true);
       try {
-        const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL || "/api"}/applications`, {
+        const searchParams = new URLSearchParams({
+          timezoneOffset: String(new Date().getTimezoneOffset()),
+        });
+        const response = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL || "/api"}/applications/metrics?${searchParams}`, {
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${token}`,
@@ -471,7 +411,7 @@ export default function Navbar() {
 
         const data = await response.json();
         if (response.ok && data.success) {
-          setApplications(data.data || []);
+          setApplicationMetrics(data.data || EMPTY_APPLICATION_METRICS);
         }
       } catch (_error) {
         toast.error("Unable to load application metrics.");
@@ -480,7 +420,7 @@ export default function Navbar() {
       }
     };
 
-    loadApplications();
+    loadApplicationMetrics();
   }, [activeDialog, token]);
 
   const initials = useMemo(() => {
@@ -499,30 +439,9 @@ export default function Navbar() {
   const passwordTooShort =
     Boolean(passwordForm.newPassword) && passwordForm.newPassword.length < 8;
 
-  const chartData = useMemo(
-    () => ({
-      daily: buildGraphSeries(applications, "daily"),
-      weekly: buildGraphSeries(applications, "weekly"),
-      monthly: buildGraphSeries(applications, "monthly"),
-    }),
-    [applications]
-  );
-
-  const appliedCount = useMemo(
-    () => applications.filter((application) =>
-      !application.is_closed && application.status === "Applied"
-    ).length,
-    [applications]
-  );
-
-  const generatedCount = useMemo(
-    () =>
-      applications.filter((application) =>
-        !application.is_closed
-        && ["Generated", "Downloaded"].includes(application.status || "")
-      ).length,
-    [applications]
-  );
+  const chartData = applicationMetrics.charts;
+  const appliedCount = applicationMetrics.applied;
+  const generatedCount = applicationMetrics.generated;
 
   const handleSignOut = async () => {
     await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL || "/api"}/auth/logout`, { method: "POST" });
@@ -1207,7 +1126,7 @@ export default function Navbar() {
           <div className="grid gap-3 sm:grid-cols-3">
             <div className="rounded-lg border border-white/8 bg-white/[0.03] p-4">
               <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Total Applications</p>
-              <p className="mt-2 text-2xl font-semibold text-slate-100">{applications.length}</p>
+              <p className="mt-2 text-2xl font-semibold text-slate-100">{applicationMetrics.total}</p>
             </div>
             <div className="rounded-lg border border-white/8 bg-white/[0.03] p-4">
               <p className="text-xs uppercase tracking-[0.2em] text-slate-500">Applied</p>

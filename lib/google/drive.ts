@@ -6,14 +6,35 @@ import { google } from "googleapis";
 const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive";
 const DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const GOOGLE_DOC_MIME = "application/vnd.google-apps.document";
+const APPLICATION_PROPERTY = "resumeApplicationId";
+const USER_PROPERTY = "resumeUserId";
+const MAX_RESUME_BYTES = 2 * 1024 * 1024;
 
 type JsonObject = Record<string, unknown>;
 
-type GoogleDocUpload = {
+type DriveResumeUpload = {
   fileId: string;
   viewLink: string;
   downloadLink: string;
 };
+
+type DriveResumeFile = {
+  id: string;
+  mimeType: string;
+  trashed: boolean;
+};
+
+export type DriveResumeDownload = {
+  bytes: Buffer;
+  sourceMimeType: string;
+};
+
+export class DriveResumeNotFoundError extends Error {
+  constructor(message = "The Google Drive resume does not exist.") {
+    super(message);
+    this.name = "DriveResumeNotFoundError";
+  }
+}
 
 function parseJson(value: string, variableName: string): JsonObject {
   try {
@@ -104,55 +125,185 @@ function errorMessage(error: unknown) {
   return "Unknown Google API error.";
 }
 
-export function googleDriveUploadsEnabled() {
-  return process.env.UPLOAD_RESUMES_TO_DRIVE?.trim().toLowerCase() === "true";
+function errorStatus(error: unknown) {
+  if (!error || typeof error !== "object") return undefined;
+  const code = (error as JsonObject).code;
+  if (typeof code === "number") return code;
+  if (typeof code === "string" && /^\d+$/.test(code)) return Number(code);
+  const response = nestedObject((error as JsonObject).response);
+  const status = response?.status;
+  if (typeof status === "number") return status;
+  return typeof status === "string" && /^\d+$/.test(status) ? Number(status) : undefined;
+}
+
+function rootFolderId() {
+  const folderId = process.env.ROOT_DRIVE_FOLDER_ID?.trim();
+  if (!folderId) throw new Error("ROOT_DRIVE_FOLDER_ID is required for Google Drive resume access.");
+  return folderId;
+}
+
+function assertIdentifier(value: string, name: string) {
+  if (!value.trim()) throw new Error(`${name} is required for Google Drive resume access.`);
+}
+
+function isSupportedResumeMime(mimeType: string | null | undefined): mimeType is typeof DOCX_MIME | typeof GOOGLE_DOC_MIME {
+  return mimeType === DOCX_MIME || mimeType === GOOGLE_DOC_MIME;
 }
 
 function queryLiteral(value: string) {
   return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
 }
 
+function viewLink(fileId: string, mimeType: string, webViewLink?: string | null) {
+  if (webViewLink) return webViewLink;
+  return mimeType === GOOGLE_DOC_MIME
+    ? `https://docs.google.com/document/d/${fileId}/edit`
+    : `https://drive.google.com/file/d/${fileId}/view`;
+}
+
+function authenticatedDownloadLink(applicationId: string) {
+  return `/api/applications/${encodeURIComponent(applicationId)}/download`;
+}
+
+function bytesFromResponse(data: unknown) {
+  if (Buffer.isBuffer(data)) return data;
+  if (data instanceof ArrayBuffer) return Buffer.from(data);
+  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  throw new Error("Google Drive returned an unexpected resume response.");
+}
+
+function assertReasonableSize(bytes: Buffer) {
+  if (bytes.byteLength > MAX_RESUME_BYTES) {
+    throw new Error("The Google Drive resume exceeds the 2 MiB download limit.");
+  }
+}
+
+export function googleDriveUploadsEnabled() {
+  return process.env.UPLOAD_RESUMES_TO_DRIVE?.trim().toLowerCase() === "true";
+}
+
+async function verifiedResumeFile(
+  fileId: string,
+  applicationId: string,
+  userId: string,
+  options: { allowOversize?: boolean; allowTrashed?: boolean } = {},
+): Promise<DriveResumeFile> {
+  assertIdentifier(fileId, "Google Drive file ID");
+  assertIdentifier(applicationId, "Application ID");
+  assertIdentifier(userId, "User ID");
+  const folderId = rootFolderId();
+  const { drive } = await driveClient();
+
+  let response;
+  try {
+    response = await drive.files.get({
+      fileId,
+      supportsAllDrives: true,
+      fields: "id,mimeType,parents,appProperties,trashed,size",
+    });
+  } catch (error) {
+    if (errorStatus(error) === 404) throw new DriveResumeNotFoundError();
+    throw error;
+  }
+  const file = response.data;
+  if (!file.id) throw new Error("Google Drive returned incomplete resume metadata.");
+  if (!file.parents?.includes(folderId)) throw new Error("The Google Drive resume is outside the configured root folder.");
+  if (file.appProperties?.[APPLICATION_PROPERTY] !== applicationId) {
+    throw new Error("The Google Drive resume does not belong to this application.");
+  }
+  if (!isSupportedResumeMime(file.mimeType)) {
+    throw new Error("The Google Drive file is not a supported DOCX resume.");
+  }
+
+  const storedUserId = file.appProperties?.[USER_PROPERTY];
+  if (storedUserId && storedUserId !== userId) {
+    throw new Error("The Google Drive resume does not belong to this user.");
+  }
+  if (!storedUserId) {
+    if (file.mimeType !== GOOGLE_DOC_MIME) {
+      throw new Error("The Google Drive resume is missing ownership metadata.");
+    }
+    // The legacy integration made native Google Docs without a user property.
+    // The application property and root-folder checks above make it safe to
+    // attach the authenticated application's owner on first access.
+    if (!file.trashed) {
+      await drive.files.update({
+        fileId,
+        supportsAllDrives: true,
+        requestBody: {
+          appProperties: {
+            ...(file.appProperties || {}),
+            [USER_PROPERTY]: userId,
+          },
+        },
+        fields: "id",
+      });
+    }
+  }
+
+  if (file.trashed && !options.allowTrashed) throw new DriveResumeNotFoundError();
+  if (!options.allowOversize && file.size && Number(file.size) > MAX_RESUME_BYTES) {
+    throw new Error("The Google Drive resume exceeds the 2 MiB download limit.");
+  }
+  return { id: file.id, mimeType: file.mimeType, trashed: Boolean(file.trashed) };
+}
+
+export async function verifyDriveResumeFile(
+  fileId: string,
+  applicationId: string,
+  userId: string,
+): Promise<{ fileId: string; sourceMimeType: string }> {
+  const file = await verifiedResumeFile(fileId, applicationId, userId);
+  return { fileId: file.id, sourceMimeType: file.mimeType };
+}
+
 export async function uploadDocxAsGoogleDoc(
   docx: Buffer,
   fileName: string,
   applicationId: string,
-): Promise<GoogleDocUpload> {
-  const folderId = process.env.ROOT_DRIVE_FOLDER_ID?.trim();
-  if (!folderId) throw new Error("ROOT_DRIVE_FOLDER_ID is required when Google Drive uploads are enabled.");
-
+  userId: string,
+): Promise<DriveResumeUpload> {
+  assertIdentifier(applicationId, "Application ID");
+  assertIdentifier(userId, "User ID");
+  assertReasonableSize(docx);
+  const folderId = rootFolderId();
   const { drive, mode } = await driveClient();
 
   try {
     const existing = await drive.files.list({
-      q: `'${queryLiteral(folderId)}' in parents and trashed = false and appProperties has { key='resumeApplicationId' and value='${queryLiteral(applicationId)}' }`,
+      q: `'${queryLiteral(folderId)}' in parents and trashed = false and appProperties has { key='${APPLICATION_PROPERTY}' and value='${queryLiteral(applicationId)}' }`,
       spaces: "drive",
-      pageSize: 1,
+      pageSize: 10,
       includeItemsFromAllDrives: true,
       supportsAllDrives: true,
-      fields: "files(id,name,mimeType,webViewLink)",
+      fields: "files(id,mimeType,webViewLink)",
     });
     const existingFile = existing.data.files?.[0];
     if (existingFile?.id) {
+      const verified = await verifiedResumeFile(existingFile.id, applicationId, userId);
       return {
-        fileId: existingFile.id,
-        viewLink: existingFile.webViewLink || `https://docs.google.com/document/d/${existingFile.id}/edit`,
-        downloadLink: `https://docs.google.com/document/d/${existingFile.id}/export?format=docx`,
+        fileId: verified.id,
+        viewLink: viewLink(verified.id, verified.mimeType, existingFile.webViewLink),
+        downloadLink: authenticatedDownloadLink(applicationId),
       };
     }
 
     const uploaded = await drive.files.create({
       requestBody: {
-        name: fileName,
-        mimeType: GOOGLE_DOC_MIME,
+        name: fileName.toLowerCase().endsWith(".docx") ? fileName : `${fileName}.docx`,
+        mimeType: DOCX_MIME,
         parents: [folderId],
-        appProperties: { resumeApplicationId: applicationId },
+        appProperties: {
+          [APPLICATION_PROPERTY]: applicationId,
+          [USER_PROPERTY]: userId,
+        },
       },
       media: {
         mimeType: DOCX_MIME,
         body: Readable.from([docx]),
       },
       supportsAllDrives: true,
-      fields: "id,name,mimeType,webViewLink",
+      fields: "id,mimeType,webViewLink",
     });
 
     const fileId = uploaded.data.id;
@@ -160,14 +311,117 @@ export async function uploadDocxAsGoogleDoc(
 
     return {
       fileId,
-      viewLink: uploaded.data.webViewLink || `https://docs.google.com/document/d/${fileId}/edit`,
-      downloadLink: `https://docs.google.com/document/d/${fileId}/export?format=docx`,
+      viewLink: viewLink(fileId, DOCX_MIME, uploaded.data.webViewLink),
+      downloadLink: authenticatedDownloadLink(applicationId),
     };
   } catch (error) {
+    if (error instanceof DriveResumeNotFoundError) throw error;
     const detail = errorMessage(error);
     const serviceAccountHint = mode === "service_account"
       ? " Service-account mode only works when ROOT_DRIVE_FOLDER_ID belongs to a Shared Drive and the service account is a member."
       : "";
     throw new Error(`Google Drive upload failed: ${detail}.${serviceAccountHint}`);
   }
+}
+
+export async function downloadResumeFromDrive(
+  fileId: string,
+  applicationId: string,
+  userId: string,
+): Promise<DriveResumeDownload> {
+  try {
+    const file = await verifiedResumeFile(fileId, applicationId, userId);
+    const { drive } = await driveClient();
+    const response = file.mimeType === GOOGLE_DOC_MIME
+      ? await drive.files.export(
+          { fileId: file.id, mimeType: DOCX_MIME },
+          { responseType: "arraybuffer" },
+        )
+      : await drive.files.get(
+          { fileId: file.id, alt: "media", supportsAllDrives: true },
+          { responseType: "arraybuffer" },
+        );
+    const bytes = bytesFromResponse(response.data);
+    assertReasonableSize(bytes);
+    return { bytes, sourceMimeType: file.mimeType };
+  } catch (error) {
+    if (error instanceof DriveResumeNotFoundError) throw error;
+    if (errorStatus(error) === 404) throw new DriveResumeNotFoundError();
+    throw new Error(`Google Drive download failed: ${errorMessage(error)}.`);
+  }
+}
+
+export async function deleteResumeFromDrive(
+  fileId: string,
+  applicationId: string,
+  userId: string,
+): Promise<{ deleted: boolean }> {
+  try {
+    const file = await verifiedResumeFile(fileId, applicationId, userId, {
+      allowOversize: true,
+      allowTrashed: true,
+    });
+    const { drive } = await driveClient();
+    await drive.files.delete({ fileId: file.id, supportsAllDrives: true });
+    return { deleted: true };
+  } catch (error) {
+    if (error instanceof DriveResumeNotFoundError || errorStatus(error) === 404) {
+      return { deleted: false };
+    }
+    throw new Error(`Google Drive deletion failed: ${errorMessage(error)}.`);
+  }
+}
+
+export async function deleteDriveResumeFilesByMetadata(
+  applicationId: string,
+  userId: string,
+): Promise<{ deleted: number }> {
+  assertIdentifier(applicationId, "Application ID");
+  assertIdentifier(userId, "User ID");
+  const folderId = rootFolderId();
+  const { drive } = await driveClient();
+  let pageToken: string | undefined;
+  const fileIds: string[] = [];
+  let deleted = 0;
+
+  do {
+    const response = await drive.files.list({
+      q: `'${queryLiteral(folderId)}' in parents and mimeType = '${DOCX_MIME}' and appProperties has { key='${APPLICATION_PROPERTY}' and value='${queryLiteral(applicationId)}' }`,
+      spaces: "drive",
+      pageSize: 100,
+      pageToken,
+      includeItemsFromAllDrives: true,
+      supportsAllDrives: true,
+      fields: "nextPageToken,files(id,appProperties)",
+    });
+
+    for (const listedFile of response.data.files || []) {
+      if (!listedFile.id) throw new Error("Google Drive returned incomplete cleanup metadata.");
+      if (listedFile.appProperties?.[USER_PROPERTY] !== userId) {
+        throw new Error("A Google Drive resume cleanup candidate has mismatched ownership metadata.");
+      }
+      fileIds.push(listedFile.id);
+    }
+
+    pageToken = response.data.nextPageToken || undefined;
+  } while (pageToken);
+
+  for (const fileId of fileIds) {
+    try {
+      const file = await verifiedResumeFile(fileId, applicationId, userId, {
+        allowOversize: true,
+        allowTrashed: true,
+      });
+      if (file.mimeType !== DOCX_MIME) {
+        throw new Error("A Google Drive resume cleanup candidate is not a raw DOCX file.");
+      }
+      await drive.files.delete({ fileId: file.id, supportsAllDrives: true });
+      deleted += 1;
+    } catch (error) {
+      if (error instanceof DriveResumeNotFoundError || errorStatus(error) === 404) continue;
+      throw error;
+    }
+  }
+
+  return { deleted };
 }

@@ -1,23 +1,29 @@
 import { NextResponse } from "next/server";
 import { authenticated, failure, unauthorized } from "@/lib/api/auth";
-import { mapApplication } from "@/lib/api/mappers";
+import { DRIVE_UPLOAD_IN_PROGRESS } from "@/lib/resume/generation-state";
 
-const APPLICATION_SELECT = `
+const APPLICATION_PAGE_SIZE = 20;
+// Keep the status-poll URL comfortably below common proxy request-line limits.
+const ACTIVE_APPLICATION_LIMIT = 40;
+const APPLICATION_STATUSES = new Set([
+  "Pending",
+  "Generating",
+  "Generated",
+  "Downloaded",
+  "Applied",
+  "Failed",
+  "Expired",
+]);
+
+const APPLICATION_LIST_SELECT = `
   id,
   profile_id,
   job_title,
   company,
-  job_posted_date,
   is_closed,
-  job_category,
-  seniority_level,
-  country,
-  employment_type,
-  industry_domain,
   job_url,
-  description,
   resume_word_path,
-  cv_path,
+  drive_file_id,
   drive_docx_link,
   drive_docx_download_link,
   drive_upload_error,
@@ -28,78 +34,120 @@ const APPLICATION_SELECT = `
   generation_error,
   profiles (
     id,
-    full_name,
-    email,
-    phone,
-    location,
-    linkedin,
-    template,
-    profile_status,
-    created_at,
-    updated_at
+    full_name
   )
 `;
 
-// Keep individual database statements small while retaining the existing API
-// contract: callers still receive every application in a single `data` array.
-const APPLICATION_PAGE_SIZE = 200;
-const MAX_APPLICATIONS_PER_REQUEST = 1_000;
+type ApplicationListRow = Record<string, any>;
+
+function mapApplicationListRow(row: ApplicationListRow) {
+  const driveUploadInProgress = row.drive_upload_error === DRIVE_UPLOAD_IN_PROGRESS;
+  const resumeAvailable = Boolean(row.drive_file_id || row.resume_word_path);
+
+  return {
+    _id: row.id,
+    job_title: row.job_title,
+    company: row.company,
+    is_closed: row.is_closed,
+    job_url: row.job_url,
+    resumeWordPath: resumeAvailable ? `/applications/${row.id}/download` : null,
+    hasLegacyResume: Boolean(row.resume_word_path),
+    driveDocxLink: row.drive_docx_link || null,
+    driveDocxDownloadLink: row.drive_docx_download_link || null,
+    driveUploadError: driveUploadInProgress ? null : row.drive_upload_error || null,
+    driveUploadInProgress,
+    date_applied: row.date_applied,
+    created_at: row.created_at,
+    updatedAt: row.updated_at,
+    status: row.status,
+    generationError: row.generation_error,
+    profile: row.profiles
+      ? { _id: row.profiles.id, fullName: row.profiles.full_name }
+      : { _id: row.profile_id, fullName: "" },
+  };
+}
+
+function parsePage(value: string | null) {
+  const page = Number.parseInt(value || "1", 10);
+  return Number.isFinite(page) && page > 0 ? page : 1;
+}
+
+function parseDate(value: string | null) {
+  if (!value) return null;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
+}
+
+function escapeLikePattern(value: string) {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
 
 export async function GET(request: Request) {
   const { supabase, user } = await authenticated();
   if (!user) return unauthorized();
-  const status = new URL(request.url).searchParams.get("status");
-  const applications: Record<string, unknown>[] = [];
 
-  for (let offset = 0; offset < MAX_APPLICATIONS_PER_REQUEST; offset += APPLICATION_PAGE_SIZE) {
-    let query = supabase
-      .from("applications")
-      .select(APPLICATION_SELECT)
-      .eq("user_id", user.id);
+  const searchParams = new URL(request.url).searchParams;
+  const page = parsePage(searchParams.get("page"));
+  const company = searchParams.get("company")?.trim().slice(0, 200) || "";
+  const requestedStatus = searchParams.get("status") || "";
+  const status = APPLICATION_STATUSES.has(requestedStatus) ? requestedStatus : "";
+  const dateFrom = parseDate(searchParams.get("dateFrom"));
+  const dateTo = parseDate(searchParams.get("dateTo"));
+  const rangeStart = (page - 1) * APPLICATION_PAGE_SIZE;
 
-    if (status) query = query.eq("status", status);
-
-    const { data, error } = await query
-      .order("created_at", { ascending: false })
-      .order("id", { ascending: false })
-      .range(offset, offset + APPLICATION_PAGE_SIZE - 1);
-
-    if (error) return failure("Failed to fetch applications.", 500, error.message);
-
-    const page = data || [];
-    applications.push(...page);
-
-    if (page.length < APPLICATION_PAGE_SIZE) {
-      return NextResponse.json({ success: true, data: applications.map(mapApplication) });
-    }
-  }
-
-  // Avoid a count query on every request. This single-row probe only runs when
-  // the result reaches the safety ceiling and prevents silent truncation.
-  let overflowQuery = supabase
+  let listQuery = supabase
     .from("applications")
-    .select("id")
+    .select(APPLICATION_LIST_SELECT, { count: "exact" })
     .eq("user_id", user.id);
 
-  if (status) overflowQuery = overflowQuery.eq("status", status);
-
-  const { data: overflow, error: overflowError } = await overflowQuery
-    .order("created_at", { ascending: false })
-    .order("id", { ascending: false })
-    .range(MAX_APPLICATIONS_PER_REQUEST, MAX_APPLICATIONS_PER_REQUEST);
-
-  if (overflowError) return failure("Failed to fetch applications.", 500, overflowError.message);
-
-  if (overflow?.length) {
-    return NextResponse.json(
-      {
-        success: false,
-        code: "APPLICATION_LIMIT_EXCEEDED",
-        message: `More than ${MAX_APPLICATIONS_PER_REQUEST} applications matched this request. Filter by status to load a smaller result.`,
-      },
-      { status: 413 },
-    );
+  if (company) {
+    listQuery = listQuery.ilike("company", `%${escapeLikePattern(company)}%`);
   }
 
-  return NextResponse.json({ success: true, data: applications.map(mapApplication) });
+  if (status === "Expired") {
+    listQuery = listQuery.eq("is_closed", true);
+  } else if (status) {
+    listQuery = listQuery.eq("is_closed", false).eq("status", status);
+  }
+
+  if (dateFrom) listQuery = listQuery.gte("date_applied", dateFrom);
+  if (dateTo) listQuery = listQuery.lt("date_applied", dateTo);
+
+  const [listResult, activeResult] = await Promise.all([
+    listQuery
+      .order("created_at", { ascending: false })
+      .order("id", { ascending: false })
+      .range(rangeStart, rangeStart + APPLICATION_PAGE_SIZE - 1),
+    supabase
+      .from("applications")
+      .select("id")
+      .eq("user_id", user.id)
+      .in("status", ["Pending", "Generating"])
+      .order("created_at", { ascending: true })
+      .limit(ACTIVE_APPLICATION_LIMIT),
+  ]);
+
+  if (listResult.error) {
+    return failure("Failed to fetch applications.", 500, listResult.error.message);
+  }
+  if (activeResult.error) {
+    return failure("Failed to fetch active application statuses.", 500, activeResult.error.message);
+  }
+
+  const total = listResult.count || 0;
+  const totalPages = Math.max(1, Math.ceil(total / APPLICATION_PAGE_SIZE));
+
+  return NextResponse.json({
+    success: true,
+    data: (listResult.data || []).map(mapApplicationListRow),
+    pagination: {
+      page,
+      pageSize: APPLICATION_PAGE_SIZE,
+      total,
+      totalPages,
+    },
+    activeIds: (activeResult.data || []).map((row) => row.id),
+  }, {
+    headers: { "Cache-Control": "private, no-store" },
+  });
 }

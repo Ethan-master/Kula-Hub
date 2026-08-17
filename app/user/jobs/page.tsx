@@ -30,8 +30,10 @@ export default function JobsPage() {
   const labelClassName = "w-36 text-sm font-medium text-slate-300";
   const [isLoading, setIsLoading] = useState(true);
   const [profiles, setProfiles] = useState<any[]>([]);
-  const [applications, setApplications] = useState<any[]>([]);
   const [selectedProfile, setSelectedProfile] = useState<any | null>(null);
+  const [isDuplicateCompany, setIsDuplicateCompany] = useState(false);
+  const [isCheckingDuplicate, setIsCheckingDuplicate] = useState(false);
+  const [duplicateCheckError, setDuplicateCheckError] = useState("");
   const [companyDuplicateAlerted, setCompanyDuplicateAlerted] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [isSaving, setIsSaving] = useState(false);
@@ -55,8 +57,57 @@ export default function JobsPage() {
 
   useEffect(() => {
     getProfiles();
-    getApplications();
   }, []);
+
+  useEffect(() => {
+    const company = formData.companyName.trim();
+    const profileId = selectedProfile?._id;
+    if (!company || !profileId) {
+      setIsDuplicateCompany(false);
+      setIsCheckingDuplicate(false);
+      setDuplicateCheckError("");
+      return;
+    }
+
+    const controller = new AbortController();
+    setIsCheckingDuplicate(true);
+    setDuplicateCheckError("");
+    const timer = window.setTimeout(async () => {
+      try {
+        const token = localStorage.getItem("token");
+        const searchParams = new URLSearchParams({ profileId, company });
+        const response = await fetch(
+          `${process.env.NEXT_PUBLIC_BACKEND_URL || "/api"}/applications/duplicate?${searchParams}`,
+          {
+            signal: controller.signal,
+            headers: {
+              "Content-Type": "application/json",
+              ...(token && { Authorization: `Bearer ${token}` }),
+            },
+          },
+        );
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data?.success) {
+          throw new Error(data?.message || data?.error || "Duplicate check failed.");
+        }
+        setIsDuplicateCompany(Boolean(data.duplicate));
+        setDuplicateCheckError("");
+      } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") return;
+        setIsDuplicateCompany(false);
+        setDuplicateCheckError(
+          error instanceof Error ? error.message : "Duplicate check failed.",
+        );
+      } finally {
+        if (!controller.signal.aborted) setIsCheckingDuplicate(false);
+      }
+    }, 350);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [formData.companyName, selectedProfile?._id]);
 
   // ------------------------
   // API Calls
@@ -141,9 +192,10 @@ export default function JobsPage() {
           profileId: "",
         });
         setSelectedProfile(null);
+        setIsDuplicateCompany(false);
+        setDuplicateCheckError("");
         setCompanyDuplicateAlerted(false);
         notifyApplicationQueue();
-        void getApplications();
       } else {
         toast.error(data?.message || data?.error || "Application could not be saved.");
       }
@@ -153,39 +205,6 @@ export default function JobsPage() {
       setIsSaving(false);
     }
   };
-
-  const getApplications = async () => {
-    try {
-      const token = localStorage.getItem("token");
-      const res = await fetch(
-        `${process.env.NEXT_PUBLIC_BACKEND_URL || "/api"}/applications`,
-        {
-          method: "GET",
-          headers: {
-            "Content-Type": "application/json",
-            ...(token && { Authorization: `Bearer ${token}` }),
-          },
-        }
-      );
-
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.success) throw new Error(data?.message || data?.error || "Applications could not be loaded.");
-      setApplications(Array.isArray(data.data) ? data.data : []);
-    } catch (error) {
-      setApplications([]);
-      setLoadError(error instanceof Error ? error.message : "Applications could not be loaded.");
-    }
-  };
-
-  const normalizedCompany = formData.companyName.trim().toLowerCase();
-  const isDuplicateCompany =
-    !!selectedProfile &&
-    !!normalizedCompany &&
-    applications.some(
-      (application) =>
-        application.profile?._id === selectedProfile._id &&
-        application.company?.trim().toLowerCase() === normalizedCompany
-    );
 
   const handleCompanyBlur = () => {
     if (isDuplicateCompany && !companyDuplicateAlerted) {
@@ -218,7 +237,7 @@ export default function JobsPage() {
                 {loadError && (
                   <div role="alert" className="flex items-center justify-between gap-4 rounded-lg border border-red-500/25 bg-red-500/10 px-4 py-3 text-sm text-red-200">
                     <span>{loadError}</span>
-                    <Button variant="outline" size="sm" onClick={() => { getProfiles(); getApplications(); }}>Retry</Button>
+                    <Button variant="outline" size="sm" onClick={getProfiles}>Retry</Button>
                   </div>
                 )}
                 {!isLoading && !loadError && profiles.length === 0 && (
@@ -275,6 +294,8 @@ export default function JobsPage() {
                       onChange={(e) =>
                         {
                           setCompanyDuplicateAlerted(false);
+                          setIsDuplicateCompany(false);
+                          setDuplicateCheckError("");
                           setFormData((prev) => ({
                             ...prev,
                             companyName: e.target.value,
@@ -288,6 +309,11 @@ export default function JobsPage() {
                   {isDuplicateCompany && (
                     <p className="pl-40 text-sm text-red-400">
                       This company already exists for the selected profile.
+                    </p>
+                  )}
+                  {duplicateCheckError && (
+                    <p className="pl-40 text-sm text-amber-400">
+                      Company duplicate check is unavailable. Try again before saving.
                     </p>
                   )}
 
@@ -319,6 +345,8 @@ export default function JobsPage() {
                           (p: any) => p._id === value
                         );
                         setCompanyDuplicateAlerted(false);
+                        setIsDuplicateCompany(false);
+                        setDuplicateCheckError("");
                         setSelectedProfile(profile);
                       }}
                     >
@@ -348,7 +376,7 @@ export default function JobsPage() {
                       variant="secondary"
                       size="sm"
                       onClick={handleAddJob}
-                      disabled={isSaving || isDuplicateCompany || profiles.length === 0 || Boolean(loadError)}
+                      disabled={isSaving || isCheckingDuplicate || isDuplicateCompany || Boolean(duplicateCheckError) || profiles.length === 0 || Boolean(loadError)}
                       data-autofill="save-job"
                       className="w-full cursor-pointer border border-cyan-400/15 bg-cyan-500/[0.12] text-cyan-100 hover:bg-cyan-500/[0.18] hover:text-white sm:w-48"
                     >

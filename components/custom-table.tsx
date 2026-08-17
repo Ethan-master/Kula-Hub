@@ -28,6 +28,12 @@ type CustomTableProps = {
   data: any[];
   rowsPerPage?: number;
   emptyMessage?: string;
+  pagination?: {
+    currentPage: number;
+    totalPages: number;
+    onPageChange: (page: number) => void;
+  };
+  rowOffset?: number;
 };
 
 const CustomTable: React.FC<CustomTableProps> = ({
@@ -35,27 +41,38 @@ const CustomTable: React.FC<CustomTableProps> = ({
   data,
   rowsPerPage = 5,
   emptyMessage = "No records yet.",
+  pagination,
+  rowOffset = 0,
 }) => {
-  const [currentPage, setCurrentPage] = useState(1);
+  const [clientPage, setClientPage] = useState(1);
 
-  const totalPages = Math.ceil(data.length / rowsPerPage);
+  const totalPages = pagination?.totalPages ?? Math.ceil(data.length / rowsPerPage);
+  const currentPage = pagination?.currentPage ?? clientPage;
 
   const startIndex = (currentPage - 1) * rowsPerPage;
-  const currentData = data.slice(startIndex, startIndex + rowsPerPage);
+  const currentData = pagination
+    ? data
+    : data.slice(startIndex, startIndex + rowsPerPage);
 
   useEffect(() => {
-    setCurrentPage((previousPage) => {
+    if (pagination) return;
+
+    setClientPage((previousPage) => {
       if (totalPages === 0) {
         return 1;
       }
 
       return Math.min(previousPage, totalPages);
     });
-  }, [totalPages]);
+  }, [pagination, totalPages]);
 
   const handlePageChange = (newPage: number) => {
     if (newPage < 1 || newPage > totalPages) return;
-    setCurrentPage(newPage);
+    if (pagination) {
+      pagination.onPageChange(newPage);
+      return;
+    }
+    setClientPage(newPage);
   };
 
   const getVisiblePages = () => {
@@ -91,7 +108,7 @@ const CustomTable: React.FC<CustomTableProps> = ({
               <TableRow key={row._id || row.id || rowIndex}>
                 {columns.map((col) => {
                   const cellContent = col.cell
-                    ? col.cell(row, rowIndex)
+                    ? col.cell(row, rowOffset + rowIndex)
                     : row[col.accessorKey];
                   return (
                     <TableCell key={col.accessorKey}>{cellContent}</TableCell>
@@ -119,7 +136,10 @@ const CustomTable: React.FC<CustomTableProps> = ({
             <PaginationLink
               href="#"
               isActive={currentPage === 1}
-              onClick={() => handlePageChange(1)}
+              onClick={(event) => {
+                event.preventDefault();
+                handlePageChange(1);
+              }}
             >
               {1}
             </PaginationLink>
@@ -134,10 +154,13 @@ const CustomTable: React.FC<CustomTableProps> = ({
 
           {getVisiblePages().map((page) => (
             <PaginationItem key={page}>
-              <PaginationLink
-                href="#"
-                isActive={currentPage === page}
-                onClick={() => handlePageChange(page)}
+            <PaginationLink
+              href="#"
+              isActive={currentPage === page}
+              onClick={(event) => {
+                event.preventDefault();
+                handlePageChange(page);
+              }}
               >
                 {page}
               </PaginationLink>
@@ -154,7 +177,10 @@ const CustomTable: React.FC<CustomTableProps> = ({
             <PaginationLink
               href="#"
               isActive={currentPage === totalPages}
-              onClick={() => handlePageChange(totalPages)}
+              onClick={(event) => {
+                event.preventDefault();
+                handlePageChange(totalPages);
+              }}
             >
               {totalPages}
             </PaginationLink>

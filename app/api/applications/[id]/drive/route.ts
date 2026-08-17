@@ -23,20 +23,21 @@ export async function POST(_request: Request, context: Context) {
     return failure("Application could not be loaded.", loadError ? 500 : 404, loadError?.message);
   }
 
-  if (application.drive_file_id && application.drive_docx_link) {
+  if (application.drive_file_id && !application.resume_word_path) {
     return NextResponse.json({
       success: true,
       kind: "completed",
-      message: "Google Docs copy is already available.",
+      message: "Google Drive resume is already available.",
       data: {
-        driveDocxLink: application.drive_docx_link,
-        driveDocxDownloadLink: application.drive_docx_download_link,
+        driveDocxLink: application.drive_docx_link
+          || `https://drive.google.com/file/d/${application.drive_file_id}/view`,
+        driveDocxDownloadLink: application.drive_docx_download_link
+          || `/api/applications/${id}/download`,
       },
     });
   }
-  if (!application.resume_word_path) {
-    return failure("Generate the resume before uploading it to Google Drive.", 409);
-  }
+
+  const hasLegacyStoredResume = Boolean(application.resume_word_path);
 
   const updatedAt = Date.parse(application.updated_at);
   const staleGenerating = application.status === "Generating"
@@ -46,9 +47,11 @@ export async function POST(_request: Request, context: Context) {
     return failure("This application is already being processed.", 409);
   }
 
-  const previousStatus = ["Downloaded", "Applied"].includes(application.status)
-    ? application.status
-    : application.queue_previous_status;
+  const previousStatus = hasLegacyStoredResume
+    ? (["Downloaded", "Applied"].includes(application.status)
+        ? application.status
+        : application.queue_previous_status)
+    : null;
   const { data: queued, error: queueError } = await supabase
     .from("applications")
     .update({
@@ -77,7 +80,11 @@ export async function POST(_request: Request, context: Context) {
   return NextResponse.json({
     success: true,
     kind: "queued",
-    message: "Google Drive upload added to the queue.",
+    message: application.drive_file_id && hasLegacyStoredResume
+      ? "Legacy Supabase Storage cleanup was added to the queue."
+      : hasLegacyStoredResume
+      ? "Legacy resume migration to Google Drive was added to the queue."
+      : "No stored resume was available, so full resume generation was added to the queue.",
     data: { _id: id, status: "Pending" },
   }, { status: 202 });
 }

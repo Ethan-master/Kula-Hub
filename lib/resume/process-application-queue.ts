@@ -42,14 +42,14 @@ async function markClaimedApplicationFailed(
 ) {
   const { data: application, error: loadError } = await supabase
     .from("applications")
-    .select("status,resume_word_path,queue_previous_status")
+    .select("status,resume_word_path,drive_file_id,queue_previous_status")
     .eq("id", applicationId)
     .eq("user_id", userId)
     .maybeSingle();
   if (loadError) throw loadError;
   if (!application) return;
 
-  const hasGeneratedResume = Boolean(application.resume_word_path);
+  const hasGeneratedResume = Boolean(application.drive_file_id || application.resume_word_path);
   const previousStatus = ["Downloaded", "Applied"].includes(application.queue_previous_status)
     ? application.queue_previous_status
     : "Generated";

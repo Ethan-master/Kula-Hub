@@ -4,3 +4,6 @@ node_modules
 .env
 .env.*
 !.env.example
+
+# Supabase CLI local link/cache metadata.
+supabase/.temp/
