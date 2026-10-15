@@ -8,6 +8,13 @@ function numberEnv(name: string, fallback: number) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+function timeoutEnv(name: string, fallback: number, maximum: number) {
+  const parsed = Number(process.env[name]);
+  return Number.isFinite(parsed) && parsed > 0
+    ? Math.min(parsed, maximum)
+    : fallback;
+}
+
 function parseJson(content: string | null): GeneratedResume {
   if (!content) throw new Error("The resume model returned an empty response.");
   const fenced = content.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
@@ -50,10 +57,14 @@ function deepSeekErrorMessage(error: unknown) {
 
 export async function generateResumeJson(profile: ResumeProfile, jobDescription: string) {
   if (!process.env.DEEPSEEK_API_KEY) throw new Error("DEEPSEEK_API_KEY is missing from .env.local.");
+  const timeoutMs = timeoutEnv("DEEPSEEK_TIMEOUT_MS", 180_000, 180_000);
   const client = new OpenAI({
     apiKey: process.env.DEEPSEEK_API_KEY,
     baseURL: process.env.DEEPSEEK_BASE_URL || "https://api.deepseek.com",
-    timeout: numberEnv("DEEPSEEK_TIMEOUT_MS", 180_000),
+    // Keep this to one bounded attempt. Retrying a 180-second request can
+    // exceed Vercel's 300-second function limit before failure is recorded.
+    timeout: timeoutMs,
+    maxRetries: 0,
   });
   const request = {
     model: process.env.DEEPSEEK_MODEL || "deepseek-chat",
@@ -71,7 +82,11 @@ export async function generateResumeJson(profile: ResumeProfile, jobDescription:
     thinking: { type: "disabled" };
   };
   try {
-    const response = await client.chat.completions.create(request);
+    const response = await client.chat.completions.create(request, {
+      // Also abort while reading a slow response body; the SDK timeout alone
+      // may stop once response headers arrive.
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     return parseJson(response.choices[0]?.message?.content || null);
   } catch (error) {
     throw new Error(deepSeekErrorMessage(error), { cause: error });
